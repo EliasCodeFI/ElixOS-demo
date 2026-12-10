@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "$#:$*" in
+    0:|1:--check) ;;
+    *) printf 'Usage: %s [--check]\n' "$0" >&2; exit 2 ;;
+esac
+
+readonly repo=EliasCodeFI/ElixOS-demo
+readonly tag=v0.01-batch4
+readonly archive=ElixOS-v0.01-batch4-Commercial-qemu-x64.zip
+readonly archive_sha=24b680152173f07463f8cd4c5d25b0e7c41a445e65bdfacca3a3e067e1a10eb8
+readonly cache="${XDG_CACHE_HOME:-$HOME/.cache}/elixos-demo"
+mkdir -p -- "$cache"
+scratch=$(mktemp -d "$cache/.launch.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+
+matches_archive() {
+    [[ -f $1 ]] && printf '%s  %s\n' "$archive_sha" "$1" | sha256sum --status --check
+}
+
+if ! matches_archive "$cache/$archive"; then
+    printf 'Downloading the ElixOS %s boot package from GitHub Releases.\n' "$tag"
+    curl --fail --location --silent --show-error \
+        --output "$scratch/$archive" \
+        "https://github.com/$repo/releases/download/$tag/$archive"
+    if ! matches_archive "$scratch/$archive"; then
+        printf 'The boot package failed its SHA-256 check.\n' >&2
+        exit 1
+    fi
+    mv -fT -- "$scratch/$archive" "$cache/$archive"
+fi
+
+python3 - "$cache/$archive" "$scratch" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+import zipfile
+
+archive, output = map(Path, sys.argv[1:])
+with zipfile.ZipFile(archive) as package:
+    for name in ("ElixOS-bzImage", "ElixOS-initramfs.cpio.gz"):
+        with package.open(f"boot/{name}") as source, (output / name).open("xb") as target:
+            shutil.copyfileobj(source, target)
+PY
+(cd "$scratch" && sha256sum --strict --check <<'SUMS'
+2152d98726e076121a296aa54dcb9f84f739c976252d6727f6ed1c22636e9c00  ElixOS-bzImage
+15533a19b6895201e6ed74eacba79b8b4025b435c065f7fe5275d4040ab17fc9  ElixOS-initramfs.cpio.gz
+SUMS
+)
+
+if [[ ${1:-} == --check ]]; then
+    exit 0
+fi
+
+printf '\nStarting ElixOS %s. Type exit inside ElixOS to shut down.\n\n' "$tag"
+qemu-system-x86_64 \
+    -machine pc-q35-8.2 -accel tcg,thread=single -icount shift=3,sleep=off \
+    -cpu Haswell-v2 -smp 2,sockets=1,cores=2,threads=1 -m 768 \
+    -nic none -display none -serial stdio -monitor none -no-reboot \
+    -kernel "$scratch/ElixOS-bzImage" -initrd "$scratch/ElixOS-initramfs.cpio.gz" \
+    -append 'console=ttyS0 rdinit=/init loglevel=4 panic=-1'
